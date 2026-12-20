@@ -200,6 +200,9 @@ def _speak_offline(text: str, output_path: str = "scratch/tts_out.wav") -> bool:
     """Fallback offline TTS using pyttsx3 (SAPI5 on Windows)."""
     try:
         import pyttsx3
+        parent = os.path.dirname(output_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         engine = pyttsx3.init()
         engine.save_to_file(text, output_path)
         engine.runAndWait()
@@ -220,6 +223,7 @@ def speak(
     if on_start:
         on_start()
 
+    os.makedirs("scratch", exist_ok=True)
     audio_path = "scratch/tts_out.mp3"
     try:
         try:
@@ -241,6 +245,7 @@ def speak(
 
 async def _speak_async(text: str) -> None:
     import edge_tts
+    os.makedirs("scratch", exist_ok=True)
     communicate = edge_tts.Communicate(text, voice=EDGE_TTS_VOICE)
     await communicate.save("scratch/tts_out.mp3")
 
