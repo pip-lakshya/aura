@@ -249,10 +249,12 @@ Speech Recognition
 Groq Whisper STT
  │
  ▼
-AURA Brain
+AURA Brain / Agent Harness (`harness.py`)
  │
  ▼
-Groq LLM
+Local Ollama LLM (`llm.py`, auto-started) + Optional Groq Fallback
+ │
+ ├── Desktop & Browser Tools
  │
  ├── Memory Tagging
  │
@@ -516,6 +518,13 @@ Or manually:
 ```bash
 pyinstaller --onedir --windowed --icon=assets/logo.ico --add-data "assets;assets" --name AURA main.py
 ```
+
+After building:
+
+* Always run **`dist/AURA/AURA.exe`** (do **not** run `build/AURA/AURA.exe` — `build/` only holds intermediate files).
+* Copy your `.env` (and optionally `contacts.json` and `aura_memory.db`) into `dist/AURA/`.
+* Make sure Ollama is installed with your model pulled (`ollama pull qwen2.5:3b`). AURA auto-starts `ollama serve` silently in the background if it isn't already running.
+* Temporary TTS audio files (`scratch/tts_out.mp3` / `tts_out.wav`) are created automatically at runtime.
 
 ---
 
