@@ -2,9 +2,12 @@ flask
 flask-cors
 requests
 PyQt6
-edge-tts
+edge-tts>=7.3.1
 sounddevice
 numpy
 SpeechRecognition
 PyAudio
-pygame 
+pygame
+pyautogui
+pyperclip
+pyttsx3

@@ -1,4 +1,8 @@
-"""Groq-powered AI helpers for AURA."""
+"""AI helpers for AURA.
+
+Primary: local Qwen model via Ollama (qwen2.5:3b - fast, local, offline)
+Fallback: Groq cloud (if configured)
+"""
 
 from __future__ import annotations
 
@@ -8,6 +12,7 @@ from typing import Any
 
 import requests
 
+import llm as _llm
 from config import load_env
 
 
@@ -26,28 +31,33 @@ EMPTY_TAGS = {
 
 
 def _call_llm(prompt: str, max_tokens: int = 300) -> str:
-    groq_api_key = os.getenv("GROQ_API_KEY", "")
-    if not groq_api_key:
-        raise ValueError("GROQ_API_KEY is not set.")
-
-    response = requests.post(
-        GROQ_URL,
-        headers={
-            "Authorization": f"Bearer {groq_api_key}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "model": MODEL_NAME,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.3,
-            "max_tokens": max_tokens,
-        },
-        timeout=REQUEST_TIMEOUT,
-    )
-    response.raise_for_status()
-
-    payload = response.json()
-    return str(payload["choices"][0]["message"]["content"]).strip()
+    """Execute LLM call using local Qwen (Ollama), with optional Groq fallback."""
+    try:
+        return _llm.simple(prompt)
+    except Exception as e:
+        groq_api_key = os.getenv("GROQ_API_KEY", "")
+        if groq_api_key:
+            try:
+                response = requests.post(
+                    GROQ_URL,
+                    headers={
+                        "Authorization": f"Bearer {groq_api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": MODEL_NAME,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.3,
+                        "max_tokens": max_tokens,
+                    },
+                    timeout=REQUEST_TIMEOUT,
+                )
+                if response.ok:
+                    payload = response.json()
+                    return str(payload["choices"][0]["message"]["content"]).strip()
+            except Exception:
+                pass
+        raise RuntimeError(f"Local Qwen model failed ({e}) and Groq fallback unavailable.")
 
 
 def _extract_json_data(text: str) -> Any:
@@ -149,7 +159,7 @@ Memory text:
 """.strip()
 
     try:
-        raw_response = _call_llm(prompt, max_tokens=120)
+        raw_response = _llm.simple(prompt)
         parsed = _extract_json_object(raw_response)
     except (KeyError, IndexError, requests.RequestException, ValueError, json.JSONDecodeError):
         return EMPTY_TAGS.copy()
@@ -193,10 +203,9 @@ Answer as AURA:
 
     try:
         answer = _call_llm(prompt, max_tokens=360)
-    except (KeyError, IndexError, requests.RequestException, ValueError, json.JSONDecodeError):
+    except Exception as exc:
         return (
-            "I cannot reach my Groq AI brain right now. Please check "
-            "GROQ_API_KEY and your internet connection."
+            f"I cannot reach my AI brain right now, Boss: {exc}"
         )
 
     return answer
@@ -227,7 +236,7 @@ Memory text:
 """.strip()
 
     try:
-        raw_response = _call_llm(prompt, max_tokens=250)
+        raw_response = _llm.simple(prompt)
         parsed = _extract_json_data(raw_response)
         if isinstance(parsed, list):
             return [

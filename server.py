@@ -21,6 +21,23 @@ from database import (
 
 app = Flask(__name__)
 
+
+@app.route("/", methods=["GET"])
+def index():
+    return jsonify({
+        "service": "AURA Personal AI Assistant",
+        "status": "online",
+        "llm": "qwen2.5:3b (local Ollama)",
+        "endpoints": {
+            "health": "/health",
+            "memories": "/memories",
+            "stats": "/stats",
+            "graph": "/graph",
+            "query": "/query (POST)",
+            "memory": "/memory (POST)",
+        },
+    })
+
 try:
     from flask_cors import CORS
 

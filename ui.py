@@ -519,7 +519,7 @@ class MessageBubble(QWidget):
         self.sender = sender.upper()
         self.text = text
         self.timestamp = timestamp
-        self.is_user = self.sender == "USER"
+        self.is_user = self.sender != "AURA"
         self.setMinimumHeight(72)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
@@ -581,82 +581,68 @@ class AuraWindow(QMainWindow):
     message_submitted = pyqtSignal(str)
     mic_requested = pyqtSignal()
     stop_requested = pyqtSignal()
+    chat_cleared = pyqtSignal()
 
     def __init__(self) -> None:
         super().__init__()
         self.status = "IDLE"
         self.resize_margin = 8
+        self.user_name = (os.getenv("AURA_USER_NAME", "LAKSHYA") or "LAKSHYA").upper().strip()
 
         self.setWindowTitle("AURA")
         self.setWindowIcon(QIcon(resource_path("assets/logo.png")))
         self.resize(1200, 700)
         self.setMinimumSize(1200, 700)
         self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowMinMaxButtonsHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
         self.root = QWidget()
         self.root.setObjectName("root")
+        self.root.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setCentralWidget(self.root)
 
+        # Center on primary display
+        primary = QApplication.primaryScreen()
+        if primary:
+            screen_geo = primary.availableGeometry()
+            x = (screen_geo.width() - 1200) // 2 + screen_geo.x()
+            y = (screen_geo.height() - 700) // 2 + screen_geo.y()
+            self.move(max(0, x), max(0, y))
+
         self.overlay = ScanlineOverlay(self.root)
+
+        # Allow taskbar minimize/restore for frameless window on Windows
+        if ctypes:
+            try:
+                hwnd = int(self.winId())
+                GWL_STYLE = -16
+                WS_MINIMIZEBOX = 0x00020000
+                WS_SYSMENU = 0x00080000
+                style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_STYLE)
+                ctypes.windll.user32.SetWindowLongW(hwnd, GWL_STYLE, style | WS_MINIMIZEBOX | WS_SYSMENU)
+            except Exception:
+                pass
 
         self._build_ui()
         self._apply_styles()
         self.set_status("IDLE")
 
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self.overlay.setGeometry(self.root.rect())
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and event.position().y() < 60:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
 
-    def nativeEvent(self, eventType, message) -> tuple[bool, int]:
-        try:
-            if ctypes is not None and eventType == b"windows_generic_MSG":
-                msg = MSG.from_address(int(message))
-                if msg.message == 0x0084:  # WM_NCHITTEST
-                    # Use QCursor.pos() for DPI-aware logical coordinates
-                    global_pos = QCursor.pos()
-                    local_pos = self.mapFromGlobal(global_pos)
-                    lx = local_pos.x()
-                    ly = local_pos.y()
-                    
-                    margin = self.resize_margin
-                    w = self.width()
-                    h = self.height()
-                    
-                    # Check corners
-                    if not self.isMaximized():
-                        if lx < margin and ly < margin:
-                            return True, 13  # HTTOPLEFT
-                        elif lx > w - margin and ly < margin:
-                            return True, 14  # HTTOPRIGHT
-                        elif lx < margin and ly > h - margin:
-                            return True, 16  # HTBOTTOMLEFT
-                        elif lx > w - margin and ly > h - margin:
-                            return True, 17  # HTBOTTOMRIGHT
-                        # Check edges
-                        elif lx < margin:
-                            return True, 10  # HTLEFT
-                        elif lx > w - margin:
-                            return True, 11  # HTRIGHT
-                        elif ly < margin:
-                            return True, 12  # HTTOP
-                        elif ly > h - margin:
-                            return True, 15  # HTBOTTOM
-                    
-                    # Check title bar area
-                    if ly < 60:
-                        if (hasattr(self, "min_button") and hasattr(self, "max_button") and hasattr(self, "close_button") and
-                            (self.min_button.geometry().contains(local_pos) or
-                             self.max_button.geometry().contains(local_pos) or
-                             self.close_button.geometry().contains(local_pos))):
-                            return False, 0  # Let Qt process clicks on window buttons
-                        return True, 2  # HTCAPTION (Title bar dragging)
-        except Exception as e:
-            print("ERROR IN NATIVE EVENT:", e)
-                    
-        return False, 0
+    def mouseMoveEvent(self, event) -> None:
+        if hasattr(self, "_drag_pos") and self._drag_pos is not None and event.buttons() == Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_pos = None
 
     def toggle_maximize_restore(self) -> None:
         if self.isMaximized():
@@ -798,6 +784,37 @@ class AuraWindow(QMainWindow):
         middle_layout.setContentsMargins(14, 14, 14, 14)
         middle_layout.setSpacing(10)
 
+        # Header for Chat with dustbin (Clear All) button
+        chat_header = QHBoxLayout()
+        chat_header.setContentsMargins(2, 0, 2, 0)
+        chat_title = QLabel("COMM LOG")
+        chat_title.setFont(QFont(FONT_FAMILY, 9, QFont.Weight.Bold))
+        chat_title.setStyleSheet("color: rgba(0, 212, 255, 180); letter-spacing: 1px;")
+        chat_header.addWidget(chat_title)
+        chat_header.addStretch(1)
+
+        self.clear_chat_button = QPushButton("🗑")
+        self.clear_chat_button.setToolTip("Clear all chat messages")
+        self.clear_chat_button.setFixedSize(28, 24)
+        self.clear_chat_button.setStyleSheet("""
+            QPushButton {
+                background: rgba(0, 90, 130, 60);
+                border: 1px solid rgba(0, 212, 255, 120);
+                border-radius: 4px;
+                color: #ff5c5c;
+                font-size: 13px;
+                padding: 0;
+            }
+            QPushButton:hover {
+                background: rgba(255, 60, 60, 140);
+                border: 1px solid #ff3b30;
+                color: #ffffff;
+            }
+        """)
+        self.clear_chat_button.clicked.connect(self.clear_chat)
+        chat_header.addWidget(self.clear_chat_button)
+        middle_layout.addLayout(chat_header)
+
         self.chat = QListWidget()
         self.chat.setSpacing(8)
         self.chat.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -844,7 +861,9 @@ class AuraWindow(QMainWindow):
         self.root.setStyleSheet(
             f"""
             QWidget#root {{
-                background: {BG_COLOR};
+                background-color: #080d16;
+                border: 2px solid #00d4ff;
+                border-radius: 10px;
                 color: #e8fbff;
                 font-family: "{FONT_FAMILY}", monospace;
             }}
@@ -915,12 +934,21 @@ class AuraWindow(QMainWindow):
 
     def add_message(self, sender: str, text: str) -> None:
         timestamp = datetime.now().strftime("%H:%M")
-        bubble = MessageBubble(sender, text, timestamp)
+        display_sender = self.user_name if sender.lower() == "user" else sender.upper()
+        bubble = MessageBubble(display_sender, text, timestamp)
         item = QListWidgetItem()
         item.setSizeHint(bubble.sizeHint())
         self.chat.addItem(item)
         self.chat.setItemWidget(item, bubble)
         self.chat.scrollToBottom()
+
+    def set_user_name(self, name: str) -> None:
+        if name.strip():
+            self.user_name = name.strip().upper()
+
+    def clear_chat(self) -> None:
+        self.chat.clear()
+        self.chat_cleared.emit()
 
     def set_input_text(self, text: str) -> None:
         self.input.setText(text)
@@ -947,22 +975,32 @@ class AuraWindow(QMainWindow):
             caption = "Listening..."
             color = "#f5d742"
             self.hud.set_listening()
+            self.mic_button.setText("STOP REC")
+            self.mic_button.setStyleSheet("background: rgba(255, 59, 48, 220); border: 2px solid #ff3b30; color: #ffffff; font-weight: bold; padding: 10px 14px; border-radius: 6px;")
         elif normalized.startswith("TRANSCRIB"):
             caption = "Transcribing voice data..."
             color = "#f5d742"
             self.hud.set_listening()
+            self.mic_button.setText("WORKING...")
+            self.mic_button.setStyleSheet("background: rgba(245, 215, 66, 200); border: 2px solid #f5d742; color: #000000; font-weight: bold; padding: 10px 14px; border-radius: 6px;")
         elif normalized.startswith("THINK"):
             caption = "Cognitive processing..."
             color = "#00d4ff"
             self.hud.set_thinking()
+            self.mic_button.setText("MIC")
+            self.mic_button.setStyleSheet("")
         elif normalized.startswith("SPEAK"):
             caption = "Speaking..."
             color = "#ff3b30"
             self.hud.set_speaking()
+            self.mic_button.setText("MIC")
+            self.mic_button.setStyleSheet("")
         else:
             caption = "Systems online. Standing by."
             color = "#2dff73"
             self.hud.set_idle()
+            self.mic_button.setText("MIC")
+            self.mic_button.setStyleSheet("")
 
         self.caption_label.setText(caption)
         self.status_dot.setStyleSheet(

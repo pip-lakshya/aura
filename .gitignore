@@ -6,7 +6,10 @@ __pycache__/
 .pytest_cache/
 aura_memory.db
 aura_voice_input.wav
+tts_out.mp3
+contacts.json
 scratch/
 dist/
 build/
 *.spec
+*.zip

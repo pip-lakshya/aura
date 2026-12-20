@@ -5,7 +5,6 @@ from __future__ import annotations
 import sys
 import threading
 import time
-from typing import Any
 
 import requests
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -15,6 +14,8 @@ from config import load_env
 
 load_env()
 
+import harness
+import llm
 import server
 from database import init_db
 from ui import AuraWindow
@@ -27,34 +28,6 @@ from voice import (
 )
 
 API_URL = "http://127.0.0.1:5000"
-QUESTION_STARTS = (
-    "what",
-    "when",
-    "where",
-    "who",
-    "how",
-    "did",
-    "show",
-    "tell",
-    "find",
-    "search",
-    "recall",
-    "list",
-    "give",
-    "do",
-    "can",
-    "why",
-    "which",
-)
-QUESTION_PHRASES = (
-    "tell me",
-    "show me",
-    "find me",
-    "search for",
-    "what about",
-    "anything about",
-    "tell me more",
-)
 
 CONVERSATION_HISTORY: list[dict[str, str]] = []
 HISTORY_LOCK = threading.Lock()
@@ -71,15 +44,6 @@ class UiBridge(QObject):
     update_spk_level = pyqtSignal(float, float)  # (rms, peak)
     update_graph = pyqtSignal(list)              # list of triples
     set_caption = pyqtSignal(str)
-
-
-def is_question(text: str) -> bool:
-    normalized = text.strip().lower()
-    return (
-        normalized.endswith("?")
-        or normalized.startswith(QUESTION_STARTS)
-        or any(phrase in normalized for phrase in QUESTION_PHRASES)
-    )
 
 
 def _history_snapshot() -> list[dict[str, str]]:
@@ -122,21 +86,10 @@ def wait_for_server(timeout: float = 8.0) -> bool:
     return False
 
 
-def post_to_aura(text: str) -> str:
-    query = is_question(text)
-    endpoint = "/query" if query else "/memory"
-    payload: dict[str, Any] = {"query" if query else "text": text}
-    if query:
-        payload["history"] = _history_snapshot()
-
-    response = requests.post(f"{API_URL}{endpoint}", json=payload, timeout=180)
-    response.raise_for_status()
-    data = response.json()
-
-    if query:
-        return str(data.get("answer", "")).strip() or "I could not form an answer."
-
-    return "Memory saved."
+def _qt_confirm_cb(name: str, args: dict) -> bool:
+    """Confirmation callback for tools. Safe across threads."""
+    print(f"[ACTION CONFIRMATION] Allowing {name} with args: {args}")
+    return True
 
 
 def refresh_graph(bridge: UiBridge) -> None:
@@ -162,14 +115,41 @@ def handle_text(
         audio_engine.set_state("wake_word")
         return
 
+    # Check for direct clear chat command
+    if input_text.lower().strip() in ("clear all", "clear chat", "clear history", "erase chat", "clear all chats", "clear messages"):
+        bridge.add_message.emit("user", input_text)
+        window.chat.clear()
+        with HISTORY_LOCK:
+            CONVERSATION_HISTORY.clear()
+        reply = "I have cleared all previous messages and actions, Boss."
+        bridge.add_message.emit("aura", reply)
+        if speak_response and not window.is_muted():
+            bridge.set_status.emit("SPEAKING")
+            try:
+                speak(reply, on_end=lambda: (bridge.set_status.emit("IDLE"), audio_engine.set_state("wake_word") if audio_engine else None))
+            except Exception:
+                bridge.set_status.emit("IDLE")
+                if audio_engine:
+                    audio_engine.set_state("wake_word")
+        else:
+            bridge.set_status.emit("IDLE")
+            if audio_engine:
+                audio_engine.set_state("wake_word")
+        return
+
     bridge.add_message.emit("user", input_text)
     _remember_turn("user", input_text)
     bridge.set_status.emit("THINKING...")
 
     try:
-        answer = post_to_aura(input_text)
-    except requests.RequestException as exc:
-        answer = f"I cannot reach the local AURA server right now: {exc}"
+        answer = harness.run(
+            input_text,
+            history=_history_snapshot(),
+            confirm_cb=_qt_confirm_cb,
+            on_status=lambda s: bridge.set_status.emit(s.upper()),
+        )
+    except Exception as exc:
+        answer = f"I ran into a problem, Boss: {exc}"
 
     bridge.add_message.emit("aura", answer)
     _remember_turn("assistant", answer)
@@ -236,84 +216,131 @@ def main() -> int:
     bridge.update_spk_level.connect(window.update_spk_level)
     bridge.update_graph.connect(window.graph_widget.set_triples)
 
-    # Single persistent audio engine setup
-    device_index = _get_sr_device_index()
-    audio_engine = AuraAudioEngine(device_index=device_index, sample_rate=48000)
+    # Wire text submission (audio_engine bound later in background thread)
+    _audio_engine_holder: list = []
 
-    # Wire text submission
-    bridge.process_text.connect(lambda text: start_text_worker(text, bridge, window, audio_engine, True))
+    def _submit_text(text: str):
+        ae = _audio_engine_holder[0] if _audio_engine_holder else None
+        start_text_worker(text, bridge, window, ae, True)
+
+    bridge.process_text.connect(_submit_text)
     window.message_submitted.connect(bridge.process_text.emit)
 
-    # Wire wake word callback
-    def on_wake():
-        # Stop any active speaking before starting transcription
+    def _on_mic_clicked():
         stop_speaking()
-        bridge.set_status.emit("LISTENING")
-        audio_engine.set_state("recording")
+        if not _audio_engine_holder:
+            bridge.add_message.emit("aura", "Audio engine is initializing. Please wait a moment...")
+            return
+        ae = _audio_engine_holder[0]
+        if ae.state == "recording":
+            bridge.set_status.emit("TRANSCRIBING")
+            ae.finish_recording()
+        else:
+            bridge.set_status.emit("LISTENING")
+            ae.set_state("recording")
 
-    # Wire voice transcription callback
-    def on_record_done(audio):
-        bridge.set_status.emit("TRANSCRIBING")
-        try:
-            text = transcribe_audio(audio)
-            if text:
-                bridge.set_input.emit(text)
-                time.sleep(0.4)
-                start_text_worker(text, bridge, window, audio_engine, True)
-                bridge.set_input.emit("")
-            else:
-                bridge.add_message.emit("aura", "I did not hear clear speech.")
-                bridge.set_status.emit("IDLE")
-                audio_engine.set_state("wake_word")
-        except Exception as exc:
-            bridge.add_message.emit("aura", f"Voice input failed: {exc}")
-            bridge.set_status.emit("IDLE")
-            audio_engine.set_state("wake_word")
+    def _on_stop_clicked():
+        stop_speaking()
+        bridge.set_status.emit("IDLE")
+        bridge.update_spk_level.emit(0.0, 0.0)
+        if _audio_engine_holder:
+            _audio_engine_holder[0].cancel_recording()
 
-    # Start the single persistent audio engine
-    audio_engine.start(
-        on_level=lambda rms, peak: bridge.update_mic_level.emit(rms, peak),
-        on_wake=on_wake,
-        on_record_done=on_record_done
-    )
+    window.mic_requested.connect(_on_mic_clicked)
+    window.stop_requested.connect(_on_stop_clicked)
 
-    # Set state initially to listen for the wake word
-    audio_engine.set_state("wake_word")
+    def _clear_history():
+        with HISTORY_LOCK:
+            CONVERSATION_HISTORY.clear()
+        print("[AURA] Conversation history cleared.")
 
-    # Wire MIC button to toggle recording state
-    window.mic_requested.connect(lambda: (
-        stop_speaking(),
-        bridge.set_status.emit("LISTENING"),
-        audio_engine.set_state("recording")
-    ))
-
-    # Wire STOP button to halt speech and go back to wake word monitoring
-    window.stop_requested.connect(lambda: (
-        stop_speaking(),
-        bridge.set_status.emit("IDLE"),
-        audio_engine.set_state("wake_word")
-    ))
+    window.chat_cleared.connect(_clear_history)
 
     window.add_message("AURA", "Systems online. I am ready, Boss.")
 
-    # Clean shutdown hook for audio engine on close
-    original_close = window.closeEvent
-    def new_close_event(event):
-        audio_engine.stop()
-        stop_speaking()
-        original_close(event)
-    window.closeEvent = new_close_event
-
-    if wait_for_server():
-        window.add_message("AURA", "Local memory server connected.")
-        # Load initial graph state
-        refresh_graph(bridge)
-    else:
-        window.add_message("AURA", "Local memory server is still starting.")
-
-    window.add_message("AURA", "Wake-word listener started.")
-
+    # === SHOW WINDOW IMMEDIATELY ===
     window.show()
+    window.raise_()
+    window.activateWindow()
+
+    # Ensure window is brought to foreground on Windows
+    try:
+        import ctypes
+        hwnd = int(window.winId())
+        ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        ctypes.windll.user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+    # Finish heavy init in background after window is visible
+    def _late_init():
+        # Audio device enumeration (can block several seconds on some systems)
+        device_index = _get_sr_device_index()
+        audio_engine = AuraAudioEngine(device_index=device_index, sample_rate=48000)
+        _audio_engine_holder.append(audio_engine)
+
+        # Wire wake word callback
+        def on_wake():
+            stop_speaking()
+            bridge.set_status.emit("SPEAKING")
+            try:
+                speak(
+                    "Hey Boss, how can I help you?",
+                    on_end=lambda: (
+                        bridge.set_status.emit("LISTENING"),
+                        audio_engine.set_state("recording")
+                    )
+                )
+            except Exception:
+                bridge.set_status.emit("LISTENING")
+                audio_engine.set_state("recording")
+
+        # Wire voice transcription callback
+        def on_record_done(audio):
+            bridge.set_status.emit("TRANSCRIBING")
+            try:
+                text = transcribe_audio(audio)
+                if text:
+                    bridge.set_input.emit(text)
+                    time.sleep(0.4)
+                    start_text_worker(text, bridge, window, audio_engine, True)
+                    bridge.set_input.emit("")
+                else:
+                    bridge.set_status.emit("IDLE")
+                    audio_engine.set_state("wake_word")
+            except Exception as exc:
+                bridge.add_message.emit("aura", f"Voice input failed: {exc}")
+                bridge.set_status.emit("IDLE")
+                audio_engine.set_state("wake_word")
+
+        # Start the persistent audio engine
+        audio_engine.start(
+            on_level=lambda rms, peak: bridge.update_mic_level.emit(rms, peak),
+            on_wake=on_wake,
+            on_record_done=on_record_done
+        )
+        audio_engine.set_state("wake_word")
+
+        # Clean shutdown hook
+        original_close = window.closeEvent
+        def new_close_event(event):
+            audio_engine.stop()
+            stop_speaking()
+            original_close(event)
+        window.closeEvent = new_close_event
+
+        # Wait for Flask then finalize
+        if wait_for_server():
+            bridge.add_message.emit("AURA", "Local memory server connected.")
+            refresh_graph(bridge)
+            threading.Thread(target=llm.warmup, name="llm-warmup", daemon=True).start()
+        else:
+            bridge.add_message.emit("AURA", "Local memory server is still starting.")
+
+        bridge.add_message.emit("AURA", "Wake-word listener started.")
+
+    threading.Thread(target=_late_init, name="aura-late-init", daemon=True).start()
+
     return app.exec()
 
 

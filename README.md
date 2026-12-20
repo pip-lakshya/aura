@@ -182,15 +182,29 @@ Inspired by:
 AURA speaks responses aloud using:
 
 ```text
-edge-tts
+edge-tts (with offline pyttsx3 SAPI5 fallback)
 ```
 
 Features:
 
 * Natural sounding voice
-* Real-time playback
+* Automatic offline fallback via `pyttsx3`
+* Real-time playback & acoustic echo shield (prevents mic feedback)
 * Mute support
 * Audio visualization
+
+---
+
+## Agentic Desktop Automation (`harness.py`)
+
+AURA now includes a tool-calling agent powered by a local Ollama LLM (`llm.py`) that executes real desktop tasks on Windows:
+
+* **Coding Problem Solver (`solve_coding_problem` & `open_tab_in_brave`)**: Opens *any* coding problem (by name, interview topic, or `potd` for Problem of the Day) on LeetCode or GeeksforGeeks in a new Brave tab, generates the optimal Python 3 + C++ solution, opens it in Notepad, and copies it to clipboard.
+* **WhatsApp & Group Messaging (`send_whatsapp`, `send_whatsapp_group`)**: Send direct messages to saved contacts / phone numbers or messages into named WhatsApp groups.
+* **Email Sending (`send_email`)**: Direct SMTP sending (if configured in `.env`) with automatic Gmail Web Compose fallback.
+* **Active Browser & Cursor Control (`search_in_active_browser`, `type_here`, `type_text`, `press_key`, `scroll_page`)**: Search in the currently focused browser tab or type at the active cursor without switching windows.
+* **Directory & App Control (`search_and_open_directory`, `open_directory`, `open_app`, `youtube_search`)**: Fuzzy-search local project folders and open them in File Explorer, launch or bring apps to focus, and play/search on YouTube.
+* **Smart HUD Controls**: Toggleable `MIC` button, dustbin clear-all chat button (erases UI messages and resets conversation history), and personalized user name header (`AURA_USER_NAME`).
 
 ---
 
@@ -273,18 +287,20 @@ PyQt6 HUD Interface
 
 ## AI Layer
 
-* Groq API
-* Llama 3.3 70B Versatile
-* Whisper Large
+* Local LLM via Ollama (`qwen2.5:3b` default, configurable via `AURA_LLM_MODEL`)
+* Agentic tool-calling loop (`harness.py`)
+* Groq API (optional Whisper STT / LLM fallback)
 
 ---
 
 ## Voice Layer
 
 * SpeechRecognition
-* PyAudio
-* edge-tts
+* PyAudio / sounddevice
+* edge-tts (>= 7.3.1)
+* pyttsx3 (offline SAPI5 fallback)
 * pygame
+* pyautogui & pyperclip (desktop automation)
 
 ---
 
@@ -391,6 +407,8 @@ AURA/
 ├── ai_brain.py
 ├── config.py
 ├── database.py
+├── harness.py
+├── llm.py
 ├── main.py
 ├── server.py
 ├── seed_memories.py
@@ -401,7 +419,8 @@ AURA/
 ├── .env.example
 ├── README.md
 │
-└── aura_memory.db
+├── contacts.json         # local only (gitignored)
+└── aura_memory.db        # local only (gitignored)
 ```
 
 ---
@@ -411,7 +430,7 @@ AURA/
 Clone repository:
 
 ```bash
-git clone https://github.com/yourusername/AURA.git
+git clone https://github.com/pip-lakshya/AURA.git
 cd AURA
 ```
 
@@ -455,13 +474,23 @@ Example:
 
 ```env
 GROQ_API_KEY=YOUR_API_KEY
+AURA_USER_NAME=LAKSHYA
 
-AURA_INPUT_DEVICE=9
+AURA_INPUT_DEVICE=
 AURA_SAMPLE_RATE=48000
+AURA_SILENCE_THRESHOLD=0.00035
+AURA_TTS_VOICE=en-US-AriaNeural
 
-AURA_SILENCE_THRESHOLD=0.0015
-AURA_WAKE_CHUNK_SECONDS=1.4
-AURA_WAKE_COOLDOWN_SECONDS=1.2
+# Local LLM (Ollama) — run: ollama pull qwen2.5:3b
+AURA_LLM_MODEL=qwen2.5:3b
+AURA_LLM_URL=http://localhost:11434
+AURA_LLM_CTX=4096
+
+# Optional SMTP Email (falls back to Gmail Web Compose if unset)
+SMTP_EMAIL=
+SMTP_PASSWORD=
+SMTP_SERVER=smtp.gmail.com
+SMTP_PORT=465
 ```
 
 ---
@@ -476,14 +505,16 @@ python main.py
 
 # Build Desktop Application
 
+Using the spec file (recommended — includes assets and hidden imports):
+
 ```bash
-pyinstaller --onedir --windowed --name AURA main.py
+pyinstaller --noconfirm AURA.spec
 ```
 
-With icon:
+Or manually:
 
 ```bash
-pyinstaller --onedir --windowed --icon=assets/logo.ico --name AURA main.py
+pyinstaller --onedir --windowed --icon=assets/logo.ico --add-data "assets;assets" --name AURA main.py
 ```
 
 ---
